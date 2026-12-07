@@ -1,0 +1,152 @@
+# Network Intrusion Detection Lab — Suricata IDS
+
+A home lab where I built a network intrusion detection system (IDS) with **Suricata**, wrote custom detection rules, and simulated attacker activity from **Kali Linux** to test what gets detected.
+
+**Tools:** Suricata 7.0.3 · Ubuntu Server 24.04 · Kali Linux · Wazuh SIEM · VirtualBox
+**Skills shown:** IDS deployment · detection engineering · Linux administration · network troubleshooting · alert analysis
+
+---
+
+## Lab Architecture
+
+```mermaid
+flowchart LR
+    K["Kali Linux<br/>Attacker<br/>192.168.56.101"] -->|test traffic| S["Ubuntu + Suricata<br/>Sensor<br/>192.168.56.102"]
+    S -->|alerts| W["Wazuh SIEM<br/>(coming in Exercise 4)"]
+    H["Windows host<br/>192.168.56.1"] -.SSH admin.-> S
+```
+
+| VM | Role | Lab IP | Resources |
+|---|---|---|---|
+| suricata-sensor | IDS sensor (Ubuntu Server 24.04 + Suricata 7.0.3) | 192.168.56.102 | 2 GB RAM, 2 CPU, 25 GB |
+| Kali Linux | Simulated attacker | 192.168.56.101 | default |
+| Wazuh | SIEM / alert dashboard | DHCP | 8 GB RAM, 4 CPU |
+
+**Network design:** every VM has a second adapter on an isolated VirtualBox **host-only network** (192.168.56.0/24). All test traffic stays on this private network and never reaches my home LAN. The sensor's lab adapter runs in **promiscuous mode** so Suricata can see traffic between other VMs, the home-lab equivalent of a SPAN/mirror port.
+
+---
+
+## Exercise 1: Custom Detection Rule (ICMP)
+
+### Objective
+Prove that the sensor is working end to end by writing my own Suricata rule, generating matching traffic, and confirming the alert fires.
+
+### The rule
+Source file: [`rules/local.rules`](rules/local.rules)
+
+```
+alert icmp any any -> $HOME_NET any (msg:"LAB - ICMP ping to sensor"; itype:8; sid:1000001; rev:1;)
+```
+
+| Part | Meaning |
+|---|---|
+| `alert` | Generate an alert (IDS mode, nothing is blocked) |
+| `icmp any any -> $HOME_NET any` | ICMP from any source to my protected network |
+| `itype:8` | ICMP Echo Request only (a ping, not the reply) |
+| `msg` | Human-readable alert name |
+| `sid:1000001` | Unique rule ID; 1,000,000+ is reserved for local rules |
+
+### Steps
+1. Saved the rule to `/etc/suricata/rules/local.rules`
+2. Added `local.rules` to `rule-files` in `suricata.yaml`
+3. Validated the config: `suricata -T -c /etc/suricata/suricata.yaml -v` (53,608 rules loaded, 0 failed)
+4. Restarted the service and watched alerts live: `tail -f /var/log/suricata/fast.log`
+5. From Kali: `ping -c 3 192.168.56.102`
+
+### Result
+All **3 of 3** ping requests from Kali (192.168.56.101) to the sensor (192.168.56.102) were detected by rule `1000001`.
+
+![Custom rule alerts](screenshots/Lab01-custom-icmp-rule.png)
+
+**Unplanned detection:** the Emerging Threats rule `2022973` *"ET INFO Possible Kali Linux hostname in DHCP Request Packet"* also fired when Kali joined the network. Suricata identified an attack-tool distribution from its DHCP hostname without any tuning, a good example of how default hostnames leak information to defenders.
+
+### MITRE ATT&CK mapping
+| Technique | ID | Relevance |
+|---|---|---|
+| Remote System Discovery | T1018 | Attackers use ping to find live hosts |
+
+---
+
+## Exercise 2: Detecting Reconnaissance (Port Scanning)
+
+### Objective
+Find out whether Suricata detects a port scan from Kali out of the box, explain any gaps, and tune the sensor to close them.
+
+### Attack simulated
+From Kali: `sudo nmap -sS 192.168.56.102`, a TCP SYN ("half-open") scan of the 1,000 most common ports. Nmap found **22/tcp (SSH)** open and finished in about 1 second.
+
+### Finding 1: The first scan was not detected
+The initial scan produced **zero scan alerts**.
+
+**Root cause:** most Emerging Threats scan rules only fire on traffic from `$EXTERNAL_NET` to `$HOME_NET`. Suricata's default `HOME_NET` covered all private ranges (`192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12`), so Kali (192.168.56.101) was treated as a **trusted internal host** and the scan rules ignored it.
+
+**Fix:** narrowed `HOME_NET` in `suricata.yaml` to the asset being protected:
+```yaml
+HOME_NET: "[192.168.56.102/32]"
+```
+Kali now falls under `EXTERNAL_NET`, the way a real outside attacker would. I validated the change with `suricata -T` before restarting the service.
+
+### Finding 2: After tuning, 5 of ~1,000 probes alerted
+Re-running the same scan triggered five Emerging Threats alerts within one second:
+
+| ET rule (SID) | Port probed | Service normally there |
+|---|---|---|
+| Suspicious inbound to mySQL (2010937) | 3306 | MySQL |
+| Suspicious inbound to PostgreSQL (2010939) | 5432 | PostgreSQL |
+| Suspicious inbound to MSSQL (2010935) | 1433 | Microsoft SQL Server |
+| Potential VNC Scan 5800-5820 (2002910) | 5801 | VNC remote desktop |
+| Suspicious inbound to Oracle SQL (2010936) | 1521 | Oracle |
+
+![ET SCAN alerts](screenshots/02-et-scan-alerts.png)
+
+**Analysis:**
+- These rules detect probes to specific **high-value ports** (databases, remote access), not the scanning *behavior*. A scan limited to common ports such as 22, 80 and 443 would likely produce **no alerts**. That is a detection gap.
+- Every probe came from the same source port (**62113**). Nmap's SYN scan reuses a single source port, which is itself a tool fingerprint.
+
+### Closing the gap: behavior-based rule (validation pending)
+I wrote a threshold rule that detects the scan *pattern* regardless of which ports are targeted:
+```
+alert tcp any any -> $HOME_NET any (msg:"LAB - Possible TCP SYN port scan"; flags:S,12; threshold:type both, track by_src, count 20, seconds 5; classtype:attempted-recon; sid:1000002; rev:1;)
+```
+
+| Part | Meaning |
+|---|---|
+| `flags:S,12` | Packets with only the SYN flag set (new connection attempts), ignoring the two ECN bits |
+| `threshold:type both` | Alert once the threshold is reached, then at most once per time window, to avoid alert floods |
+| `track by_src, count 20, seconds 5` | 20+ SYNs from one source IP within 5 seconds |
+| `classtype:attempted-recon` | Categorizes the alert as reconnaissance |
+
+**Status:** the rule loaded successfully (`suricata -T`: 53,609 rules, 0 failed). End-to-end validation against a live scan is the next step; the sensor's SSH session dropped during that test run.
+
+### Observation: alert noise
+The `ET INFO Possible Kali Linux hostname in DHCP Request` rule fired **every ~5 minutes** as Kali renewed its DHCP lease. In a production SOC, a recurring low-value alert like this would be tuned (suppressed or thresholded) to prevent alert fatigue.
+
+### MITRE ATT&CK mapping
+| Technique | ID | Relevance |
+|---|---|---|
+| Network Service Discovery | T1046 | Port scanning to find open services |
+
+---
+
+## Troubleshooting Log
+
+Real problems I hit and how I solved them:
+
+| Problem | Root cause | Fix |
+|---|---|---|
+| Suricata service `failed` after install | Default config listens on `eth0`, which doesn't exist on this VM | Changed `af-packet` interface to `enp0s8` (the lab adapter) |
+| Package downloads hung indefinitely | VM had a broken IPv6 route; Ubuntu tried IPv6 first | Confirmed with `ping` vs `ping -4`, then set IPv4 precedence in `/etc/gai.conf` |
+| Second network adapter had no IP | Ubuntu only configures adapters present at install time | `netplan set ethernets.enp0s8.dhcp4=true` + `netplan apply` |
+| Suricata PPA "not found" | Repository no longer available under that name | Used Ubuntu's packaged Suricata 7.0.3 instead |
+| Port scan not detected | `HOME_NET` included the attacker's subnet, so `$EXTERNAL_NET` rules never matched | Narrowed `HOME_NET` to the protected host (192.168.56.102/32) |
+| Config edit corrupted a YAML line | A `sed` backreference (`\1`) lost its backslash when pasted, writing a literal `1` and removing indentation | Caught it by checking with `grep` before restarting; restored from a backup and used a simpler `sed` pattern |
+
+---
+
+## Roadmap
+- [x] **Exercise 1:** Custom ICMP detection rule
+- [x] **Exercise 2:** Detect reconnaissance (port scanning), MITRE T1046
+  - [ ] Validate behavior-based scan rule `1000002` against a live scan
+- [ ] **Exercise 3:** Detect SSH brute force from network and host logs, MITRE T1110
+- [ ] **Exercise 4:** Forward Suricata alerts to Wazuh and investigate as a SOC analyst
+- [ ] **Incident report** summarizing findings and recommendations
