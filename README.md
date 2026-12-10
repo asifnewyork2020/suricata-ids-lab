@@ -12,7 +12,7 @@ A home lab where I built a network intrusion detection system (IDS) with **Suric
 ```mermaid
 flowchart LR
     K["Kali Linux<br/>Attacker<br/>192.168.56.101"] -->|test traffic| S["Ubuntu + Suricata<br/>Sensor<br/>192.168.56.102"]
-    S -->|alerts| W["Wazuh SIEM<br/>(coming in Exercise 4)"]
+    S -->|eve.json via Wazuh agent| W["Wazuh SIEM<br/>192.168.56.103"]
     H["Windows host<br/>192.168.56.1"] -.SSH admin.-> S
 ```
 
@@ -20,7 +20,7 @@ flowchart LR
 |---|---|---|---|
 | suricata-sensor | IDS sensor (Ubuntu Server 24.04 + Suricata 7.0.3) | 192.168.56.102 | 2 GB RAM, 2 CPU, 25 GB |
 | Kali Linux | Simulated attacker | 192.168.56.101 | default |
-| Wazuh | SIEM / alert dashboard | DHCP | 8 GB RAM, 4 CPU |
+| Wazuh | SIEM / alert dashboard | 192.168.56.103 | 8 GB RAM, 4 CPU |
 
 **Network design:** every VM has a second adapter on an isolated VirtualBox **host-only network** (192.168.56.0/24). All test traffic stays on this private network and never reaches my home LAN. The sensor's lab adapter runs in **promiscuous mode** so Suricata can see traffic between other VMs, the home-lab equivalent of a SPAN/mirror port.
 
@@ -179,6 +179,60 @@ During the attack, this rule (SID 1000003) fired at the same instant and from th
 
 ---
 
+## Exercise 4: Centralizing Detection in a Wazuh SIEM
+
+### Objective
+Connect the Suricata sensor to a **Wazuh SIEM** so all detections land in one searchable, enriched dashboard — and investigate the earlier attacks there.
+
+### What I built
+```
+Suricata detects  →  writes /var/log/suricata/eve.json  →  Wazuh agent ships it
+   →  Wazuh manager (192.168.56.103)  →  dashboard (search, MITRE & compliance mapping)
+```
+
+### Steps
+1. Brought up the Wazuh manager; its API first showed **Offline** (startup timed out on a resource-limited VM) — restarted `wazuh-manager` and confirmed `active (running)`, which brought the dashboard API online.
+2. Installed the **Wazuh agent** on the sensor, pointed at the manager over the isolated lab network (`WAZUH_MANAGER=192.168.56.103`); confirmed the agent showed **Active** in the dashboard.
+3. Added a `localfile` block to `/var/ossec/etc/ossec.conf` so the agent reads Suricata's `eve.json`:
+   ```xml
+   <localfile>
+     <log_format>json</log_format>
+     <location>/var/log/suricata/eve.json</location>
+   </localfile>
+   ```
+4. Re-ran the Nmap scan and Hydra brute force from Kali, then searched the SIEM.
+
+### Results in the SIEM
+Searching `rule.groups: ids` surfaced the Suricata engine alerts inside Wazuh, including **my own custom rule**:
+
+```
+data.alert.signature: LAB - Possible SSH brute force
+data.alert.signature_id: 1000003
+data.alert.category: Attempted Administrator Privilege Gain
+data.src_ip: 192.168.56.101  ->  data.dest_port: 22
+```
+
+![Suricata alerts in Wazuh](screenshots/04-suricata-alerts-in-wazuh.png)
+
+Wazuh also detected the SSH brute force from the host's own `sshd` logs and **auto-enriched** each event:
+
+| Enrichment | Example value |
+|---|---|
+| MITRE ATT&CK | `T1110.001` Password Guessing |
+| Compliance | PCI DSS 10.2.4/10.2.5, HIPAA 164.312.b, NIST 800-53 AU.14/AC.7, GDPR |
+| Source / target | `data.srcip: 192.168.56.101`, `data.dstuser: asif` |
+
+![Wazuh MITRE & compliance enrichment](screenshots/04-wazuh-mitre-enrichment.png)
+
+**Takeaway:** a SIEM turns raw detections into enriched, categorized, searchable events. The same SSH attack was caught two independent ways — the Suricata network rule and the host `sshd` log — and Wazuh unified them, tagged them with MITRE techniques, and mapped them to compliance frameworks automatically.
+
+### MITRE ATT&CK mapping
+| Technique | ID | Relevance |
+|---|---|---|
+| Brute Force: Password Guessing | T1110.001 | Confirmed and auto-tagged by Wazuh |
+
+---
+
 ## Troubleshooting Log
 
 Real problems I hit and how I solved them:
@@ -192,6 +246,7 @@ Real problems I hit and how I solved them:
 | Port scan not detected | `HOME_NET` included the attacker's subnet, so `$EXTERNAL_NET` rules never matched | Narrowed `HOME_NET` to the protected host (192.168.56.102/32) |
 | Config edit corrupted a YAML line | A `sed` backreference (`\1`) lost its backslash when pasted, writing a literal `1` and removing indentation | Caught it by checking with `grep` before restarting; restored from a backup and used a simpler `sed` pattern |
 | SSH from the host timed out, but ping worked | ICMP succeeded while TCP/22 did not — SSH service hadn't finished starting after boot | Confirmed the listener on the sensor; SSH came up once the VM finished booting. Ping ≠ service reachable |
+| Wazuh dashboard API "Offline" | `wazuh-manager` startup exceeded systemd's timeout on a resource-limited VM and was marked failed | Restarted the manager, confirmed `active (running)` and port 55000 listening, then reconnected the dashboard |
 
 ---
 
@@ -199,5 +254,6 @@ Real problems I hit and how I solved them:
 - [x] **Exercise 1:** Custom ICMP detection rule
 - [x] **Exercise 2:** Detect reconnaissance (port scanning), MITRE T1046
 - [x] **Exercise 3:** Detect SSH brute force from network and host logs, MITRE T1110
-- [ ] **Exercise 4:** Forward Suricata alerts to Wazuh and investigate as a SOC analyst
+- [x] **Exercise 4:** Forward Suricata alerts to Wazuh and investigate as a SOC analyst
+- [ ] **Exercise 5 (capstone):** Monitor a real home network — baseline, tune noise, investigate
 - [ ] **Incident report** summarizing findings and recommendations
