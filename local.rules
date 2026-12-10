@@ -11,5 +11,10 @@ alert icmp any any -> $HOME_NET any (msg:"LAB - ICMP ping to sensor"; itype:8; s
 # Exercise 2 - Detect TCP SYN port scanning by behavior (any port)
 # Fires when one source sends 20+ SYN packets within 5 seconds; alerts at most once per window.
 # MITRE ATT&CK: T1046 Network Service Discovery
-# Status: loaded (suricata -T: 0 rules failed); live validation pending
 alert tcp any any -> $HOME_NET any (msg:"LAB - Possible TCP SYN port scan"; flags:S,12; threshold:type both, track by_src, count 20, seconds 5; classtype:attempted-recon; sid:1000002; rev:1;)
+
+# Exercise 3 - Detect SSH brute force by behavior
+# Fires when one source makes 5+ new connections to port 22 within 20 seconds.
+# Confirmed firing alongside ET SCAN rule 2001219 during a Hydra attack.
+# MITRE ATT&CK: T1110 Brute Force
+alert tcp any any -> $HOME_NET 22 (msg:"LAB - Possible SSH brute force"; flags:S; threshold:type both, track by_src, count 5, seconds 20; classtype:attempted-admin; sid:1000003; rev:1;)

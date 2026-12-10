@@ -128,6 +128,57 @@ The `ET INFO Possible Kali Linux hostname in DHCP Request` rule fired **every ~5
 
 ---
 
+## Exercise 3: Detecting an SSH Brute-Force Attack
+
+### Objective
+Simulate a password-guessing attack against SSH, detect it from **both** the network and the host, and write a custom rule to catch the behavior.
+
+### Attack simulated
+From Kali, using **Hydra** against the sensor's own SSH service:
+```
+hydra -l asif -P passwords.txt ssh://192.168.56.102 -t 4
+```
+A small password list drove repeated login attempts for user `asif`. All testing was against my own sensor on the isolated lab network.
+
+### Two views of the same attack
+A real investigation correlates the network and the host. Both pointed to the same source, 192.168.56.101.
+
+| Source | What it showed |
+|---|---|
+| **Network (Suricata)** | One alert: `ET SCAN Potential SSH Scan` (SID 2001219). Tells you *that* an SSH attack is happening and from where. |
+| **Host (`/var/log/auth.log`)** | Every individual attempt: `Failed password for asif from 192.168.56.101`, `authentication failure`, `Connection closed ... [preauth]`. Tells you *exactly what* was tried and against which account. |
+
+```
+sudo grep "Failed password" /var/log/auth.log
+```
+
+![auth.log failures](screenshots/03-auth-log-failures.png)
+
+**Takeaway:** network detection and host logs are complementary. The IDS flags the threat and the source; the host log provides the per-attempt evidence. An analyst needs both, and they corroborate each other.
+
+### Custom rule (confirmed firing)
+```
+alert tcp any any -> $HOME_NET 22 (msg:"LAB - Possible SSH brute force"; flags:S; threshold:type both, track by_src, count 5, seconds 20; classtype:attempted-admin; sid:1000003; rev:1;)
+```
+
+| Part | Meaning |
+|---|---|
+| `-> $HOME_NET 22` | New connections aimed at SSH |
+| `flags:S` | SYN packets (connection attempts) |
+| `threshold: count 5, seconds 20, track by_src` | 5+ attempts from one source in 20s |
+| `classtype:attempted-admin` | Classifies it as an attempt to gain admin access → Priority 1 |
+
+During the attack, this rule (SID 1000003) fired at the same instant and from the same source port as the Emerging Threats rule 2001219 — two independent detections agreeing on one event. `threshold:type both` meant it alerted once on the burst rather than flooding.
+
+![Custom SSH brute-force rule](screenshots/03b-custom-ssh-brute-force.png)
+
+### MITRE ATT&CK mapping
+| Technique | ID | Relevance |
+|---|---|---|
+| Brute Force | T1110 | Repeated password guessing against a login service |
+
+---
+
 ## Troubleshooting Log
 
 Real problems I hit and how I solved them:
@@ -140,13 +191,13 @@ Real problems I hit and how I solved them:
 | Suricata PPA "not found" | Repository no longer available under that name | Used Ubuntu's packaged Suricata 7.0.3 instead |
 | Port scan not detected | `HOME_NET` included the attacker's subnet, so `$EXTERNAL_NET` rules never matched | Narrowed `HOME_NET` to the protected host (192.168.56.102/32) |
 | Config edit corrupted a YAML line | A `sed` backreference (`\1`) lost its backslash when pasted, writing a literal `1` and removing indentation | Caught it by checking with `grep` before restarting; restored from a backup and used a simpler `sed` pattern |
+| SSH from the host timed out, but ping worked | ICMP succeeded while TCP/22 did not — SSH service hadn't finished starting after boot | Confirmed the listener on the sensor; SSH came up once the VM finished booting. Ping ≠ service reachable |
 
 ---
 
 ## Roadmap
 - [x] **Exercise 1:** Custom ICMP detection rule
 - [x] **Exercise 2:** Detect reconnaissance (port scanning), MITRE T1046
-  - [ ] Validate behavior-based scan rule `1000002` against a live scan
-- [ ] **Exercise 3:** Detect SSH brute force from network and host logs, MITRE T1110
+- [x] **Exercise 3:** Detect SSH brute force from network and host logs, MITRE T1110
 - [ ] **Exercise 4:** Forward Suricata alerts to Wazuh and investigate as a SOC analyst
 - [ ] **Incident report** summarizing findings and recommendations
