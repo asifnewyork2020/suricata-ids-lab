@@ -233,6 +233,41 @@ Wazuh also detected the SSH brute force from the host's own `sshd` logs and **au
 
 ---
 
+## Exercise 5: Tuning Against Real Traffic (Capstone)
+
+### Objective
+Move from clean lab attacks to **real-world traffic**, where the skill isn't catching an obvious attack — it's separating genuine threats from everyday noise, then tuning the sensor.
+
+### Method
+1. Captured ~5 minutes of my own real browsing with `tcpdump` (599 packets), then copied the pcap to the sensor with `scp`.
+2. Ran Suricata in **offline mode** against the capture, overriding HOME_NET for the run so rules applied to the real subnet:
+   ```
+   sudo suricata -r homecap.pcap -c /etc/suricata/suricata.yaml -l ex5 \
+     --set vars.address-groups.HOME_NET="[192.168.0.0/16]"
+   ```
+
+### Analysis: all alerts were false positives
+599 packets produced **4 alerts**, all identical: `SURICATA UDPv6 invalid checksum` (sig 2200078). **Zero real threats.** I determined all four were false positives for two reasons:
+
+1. **Checksum offloading** — modern NICs compute checksums in hardware *after* capture, so the captured copy looks "invalid" while the real packet is fine. This is the most common false positive in packet analysis.
+2. **The traffic was benign anyway** — `fe80::...` → `ff02::1:2` on ports 546/547 is **DHCPv6**, normal IPv6 address autoconfiguration, not an attack.
+
+![Real-traffic alerts (all false positives)](screenshots/05-real-traffic-alerts.png)
+
+### Tuning: suppressed the noise, kept the detections
+Added a suppression rule to `/etc/suricata/threshold.config`:
+```
+suppress gen_id 1, sig_id 2200078
+```
+Re-running against the same capture produced **0 alerts** — the known noise is gone, while every real detection rule (ICMP, port scan, SSH brute force) stays active.
+
+![Tuned to zero false positives](screenshots/05-tuned-to-zero.png)
+
+### Takeaway
+A sensor that cries wolf gets ignored. The analyst's job is to investigate each alert, decide real-vs-noise, and tune — **without** suppressing genuine threats. Here: 4 noise alerts → investigated → 1 suppression rule → 0 false positives, detections intact.
+
+---
+
 ## Troubleshooting Log
 
 Real problems I hit and how I solved them:
@@ -255,5 +290,5 @@ Real problems I hit and how I solved them:
 - [x] **Exercise 2:** Detect reconnaissance (port scanning), MITRE T1046
 - [x] **Exercise 3:** Detect SSH brute force from network and host logs, MITRE T1110
 - [x] **Exercise 4:** Forward Suricata alerts to Wazuh and investigate as a SOC analyst
-- [ ] **Exercise 5 (capstone):** Monitor a real home network — baseline, tune noise, investigate
+- [x] **Exercise 5 (capstone):** Tune the sensor against real captured traffic — analyze, suppress noise, verify
 - [ ] **Incident report** summarizing findings and recommendations
