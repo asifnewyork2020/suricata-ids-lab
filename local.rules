@@ -18,3 +18,12 @@ alert tcp any any -> $HOME_NET any (msg:"LAB - Possible TCP SYN port scan"; flag
 # Confirmed firing alongside ET SCAN rule 2001219 during a Hydra attack.
 # MITRE ATT&CK: T1110 Brute Force
 alert tcp any any -> $HOME_NET 22 (msg:"LAB - Possible SSH brute force"; flags:S; threshold:type both, track by_src, count 5, seconds 20; classtype:attempted-admin; sid:1000003; rev:1;)
+
+# Exercise 6 - Detect SQL injection in HTTP requests (OR-based)
+# Default ET ruleset did NOT flag this payload; this custom rule closes the gap.
+# MITRE ATT&CK: T1190 Exploit Public-Facing Application (OWASP A03: Injection)
+alert http any any -> $HOME_NET any (msg:"LAB - Possible SQL Injection"; flow:to_server,established; http.uri; pcre:"/(\x27|%27)[+\s]*(or|and)[+\s]*(\x27|%27)?\d/i"; classtype:web-application-attack; sid:1000004; rev:1;)
+
+# Exercise 6 - Detect script tag (XSS) in HTTP request (backup to ET rule 2009714)
+# MITRE ATT&CK: T1059 (client-side execution via OWASP A03: XSS)
+alert http any any -> $HOME_NET any (msg:"LAB - Possible XSS attempt"; flow:to_server,established; http.uri; content:"<script"; nocase; classtype:web-application-attack; sid:1000005; rev:1;)

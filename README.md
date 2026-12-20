@@ -268,6 +268,55 @@ A sensor that cries wolf gets ignored. The analyst's job is to investigate each 
 
 ---
 
+## Exercise 6: Web Application Attacks — SQL Injection & XSS
+
+### Objective
+Extend detection from the network layer to the **application layer** (OWASP Top 10). Attack a deliberately vulnerable web app, detect the attacks, and identify the gaps in default coverage.
+
+### Setup
+Ran **DVWA** (Damn Vulnerable Web Application) in a Docker container on the sensor (`docker run -d -p 80:80 vulnerables/web-dvwa`), set to "Low" security. Attacked it from Kali's browser over the isolated lab network so Suricata could inspect the plaintext HTTP.
+
+### Attack 1: SQL Injection (OWASP A03 / MITRE T1190)
+Submitted `1' OR '1'='1` in DVWA's User ID field. The app's query became `...WHERE user_id = '1' OR '1'='1'` — always true — so it returned the **entire user table** instead of one record.
+
+**Finding:** the default Emerging Threats ruleset **did not flag** this payload. I wrote a custom rule (**SID 1000004**) matching the `' OR '1`-style pattern in the HTTP URI, reloaded, and confirmed it fired:
+```
+[1:1000004:1] LAB - Possible SQL Injection [Web Application Attack] 192.168.56.101 -> 192.168.56.102:80
+```
+
+![SQL injection detected](screenshots/06-sqli-detected.png)
+
+### Attack 2: Reflected XSS (OWASP A03 / MITRE T1059)
+Submitted `<script>alert('XSS')</script>` in DVWA's reflected-XSS field; the browser executed the injected script (pop-up), confirming the app renders user input as HTML.
+
+**Finding:** this one the default ruleset **did** catch — `ET WEB_SERVER Script tag in URI` (SID 2009714). I added a custom rule (**SID 1000005**) as a labeled backup.
+
+![XSS detected](screenshots/06-xss-detected.png)
+
+### Key insight: coverage varies by attack type
+| Attack | Default ET ruleset | Action |
+|---|---|---|
+| SQL injection (`' OR '1`) | Not detected | Wrote custom rule 1000004 |
+| Reflected XSS (`<script>`) | Detected (ET 2009714) | Added backup rule 1000005 |
+
+You only know your detection gaps by **testing**. The ruleset covered obvious script-tag XSS but missed this SQLi — a realistic reminder that a signature set is never "complete."
+
+### Prevention (defender recommendations)
+| Attack | Fix in the application |
+|---|---|
+| SQL injection | **Parameterized queries** — separate SQL code from user data |
+| XSS | **Output encoding** + input validation — never render user input as HTML/script |
+| Both | **WAF** (ModSecurity + OWASP CRS) as a safety net; IDS detection as monitoring |
+
+This is the same vulnerability class (unpatched web-app injection) that caused the **Equifax breach** analyzed in my separate case study.
+
+### MITRE ATT&CK mapping
+| Technique | ID | Relevance |
+|---|---|---|
+| Exploit Public-Facing Application | T1190 | SQL injection against a web app |
+
+---
+
 ## Troubleshooting Log
 
 Real problems I hit and how I solved them:
@@ -291,4 +340,5 @@ Real problems I hit and how I solved them:
 - [x] **Exercise 3:** Detect SSH brute force from network and host logs, MITRE T1110
 - [x] **Exercise 4:** Forward Suricata alerts to Wazuh and investigate as a SOC analyst
 - [x] **Exercise 5 (capstone):** Tune the sensor against real captured traffic — analyze, suppress noise, verify
-- [ ] **Incident report** summarizing findings and recommendations
+- [x] **Exercise 6:** Web application attacks (SQL injection & XSS) with DVWA, MITRE T1190
+- [x] **Incident report** summarizing findings and recommendations — [`reports/incident-report.md`](reports/incident-report.md)
